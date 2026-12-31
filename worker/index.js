@@ -1,3 +1,5 @@
+import { Container, getContainer } from "@cloudflare/containers";
+
 const page = String.raw`<!doctype html>
 <html lang="en">
   <head>
@@ -242,6 +244,15 @@ const page = String.raw`<!doctype html>
         overflow-wrap: anywhere;
         user-select: all;
       }
+
+      .password-form {
+        margin-top: 0.75rem;
+        padding: 0.4rem;
+        border-radius: 0.8rem;
+        box-shadow: none;
+      }
+
+      .save-link { margin: 0.75rem 0; }
       [hidden] { display: none !important; }
 
       @media (max-width: 640px) {
@@ -293,10 +304,19 @@ const page = String.raw`<!doctype html>
         <button class="secondary" id="download-audio" type="button" aria-controls="download-panel" hidden>Download audio</button>
         <a class="youtube-link" id="youtube-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on YouTube ↗</a>
       </div>
-      <section class="download-panel" id="download-panel" aria-label="Download command" hidden>
+      <section class="download-panel" id="download-panel" aria-label="Download" hidden>
         <p id="download-status" role="status" aria-live="polite"></p>
-        <code class="command" id="download-command"></code>
-        <p>Needs <a href="https://github.com/yt-dlp/yt-dlp/wiki/Installation" target="_blank" rel="noopener noreferrer">yt-dlp</a> and ffmpeg on your computer. Only download videos you own or have permission to save.</p>
+        <form class="password-form" id="password-form" hidden>
+          <label for="download-password">Download password</label>
+          <input id="download-password" type="password" autocomplete="current-password" placeholder="Download password" required>
+          <button type="submit">Continue</button>
+        </form>
+        <a class="youtube-link save-link" id="save-link" href="#" hidden>Save file</a>
+        <div id="download-fallback" hidden>
+          <code class="command" id="download-command"></code>
+          <p>Needs <a href="https://github.com/yt-dlp/yt-dlp/wiki/Installation" target="_blank" rel="noopener noreferrer">yt-dlp</a> and ffmpeg on your computer.</p>
+        </div>
+        <p>Only download videos you own or have permission to save.</p>
       </section>
     </main>
 
@@ -312,7 +332,14 @@ const page = String.raw`<!doctype html>
       const downloadPanel = document.querySelector("#download-panel");
       const downloadStatus = document.querySelector("#download-status");
       const downloadCommand = document.querySelector("#download-command");
+      const downloadFallback = document.querySelector("#download-fallback");
+      const passwordForm = document.querySelector("#password-form");
+      const passwordInput = document.querySelector("#download-password");
+      const saveLink = document.querySelector("#save-link");
       let currentVideoId = null;
+      let pendingKind = null;
+      let activeRun = 0;
+      let sessionPassword = "";
 
       function extractVideoId(value) {
         const candidate = value.trim();
@@ -341,24 +368,115 @@ const page = String.raw`<!doctype html>
         return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
       }
 
-      async function showDownload(kind) {
-        if (!currentVideoId) return;
-        const preset = kind === "audio" ? "mp3" : "mp4";
-        const command = "yt-dlp -t " + preset + ' "https://www.youtube.com/watch?v=' + currentVideoId + '"';
-        downloadCommand.textContent = command;
-        downloadPanel.hidden = false;
-
-        let copied = false;
+      function savedPassword(value) {
+        if (value !== undefined) sessionPassword = value;
         try {
-          await navigator.clipboard.writeText(command);
-          copied = true;
+          if (value !== undefined) localStorage.setItem("downloadPassword", value);
+          return sessionPassword || localStorage.getItem("downloadPassword") || "";
         } catch {
-          // Clipboard access can be blocked; the command stays visible to copy by hand.
+          return sessionPassword;
         }
-        if (downloadCommand.textContent !== command) return;
-        downloadStatus.textContent = (copied ? "Command copied. Paste it" : "Copy this command and paste it") +
-          " into a terminal to save the " + kind + " as an " + preset.toUpperCase() + ".";
+      }
+
+      function showPanel(text) {
+        downloadStatus.textContent = text;
+        passwordForm.hidden = true;
+        saveLink.hidden = true;
+        downloadFallback.hidden = true;
+        downloadPanel.hidden = false;
+      }
+
+      function askPassword(kind, text) {
+        pendingKind = kind;
+        showPanel(text);
+        passwordForm.hidden = false;
+        passwordInput.value = "";
+        passwordInput.focus();
+      }
+
+      function showFallback(kind, videoId, reason) {
+        const preset = kind === "audio" ? "mp3" : "mp4";
+        showPanel(reason + " You can run this in a terminal on your own computer instead:");
+        downloadCommand.textContent = "yt-dlp -t " + preset + ' "https://www.youtube.com/watch?v=' + videoId + '"';
+        downloadFallback.hidden = false;
         downloadPanel.scrollIntoView({ block: "nearest" });
+      }
+
+      async function startDownload(kind) {
+        if (!currentVideoId) return;
+        const videoId = currentVideoId;
+        const password = savedPassword();
+        if (!password) {
+          activeRun += 1;
+          askPassword(kind, "Enter the download password.");
+          downloadPanel.scrollIntoView({ block: "nearest" });
+          return;
+        }
+
+        const run = ++activeRun;
+        showPanel("Starting the " + kind + " download. The first one can take a minute.");
+        downloadPanel.scrollIntoView({ block: "nearest" });
+
+        try {
+          const response = await fetch("/api/jobs", {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-download-password": password },
+            body: JSON.stringify({ videoId, kind }),
+          });
+          const started = await response.json();
+          if (run !== activeRun) return;
+          if (response.status === 401) {
+            savedPassword("");
+            askPassword(kind, "That password isn’t right. Try again.");
+            return;
+          }
+          if (response.status === 409 || response.status === 429) {
+            showPanel(started.error);
+            return;
+          }
+          if (!response.ok) {
+            showFallback(kind, videoId, started.error);
+            return;
+          }
+
+          const jobUrl = "/api/jobs/" + started.job;
+          let misses = 0;
+          while (run === activeRun) {
+            await new Promise((resolve) => window.setTimeout(resolve, 2000));
+            if (run !== activeRun) return;
+            let job;
+            try {
+              const poll = await fetch(jobUrl);
+              job = await poll.json();
+              if (poll.status >= 500) throw new Error("server");
+              misses = 0;
+              if (poll.status === 404) job.status = "error";
+            } catch (error) {
+              misses += 1;
+              if (misses > 4) throw error;
+              continue;
+            }
+            if (run !== activeRun) return;
+
+            if (job.status === "done") {
+              showPanel("Your " + kind + " is ready. If it didn’t start saving, use the button below.");
+              saveLink.href = jobUrl + "/file";
+              saveLink.hidden = false;
+              saveLink.click();
+              return;
+            }
+            if (job.status === "error") {
+              showFallback(kind, videoId, job.error);
+              return;
+            }
+            const percent = Math.floor(job.progress || 0);
+            downloadStatus.textContent = percent >= 100
+              ? "Finishing the " + kind + " file…"
+              : "Fetching the " + kind + " from YouTube… " + percent + "%";
+          }
+        } catch {
+          if (run === activeRun) showFallback(kind, videoId, "The download service didn’t respond.");
+        }
       }
 
       function loadVideo(rawValue) {
@@ -389,7 +507,7 @@ const page = String.raw`<!doctype html>
         downloadVideo.hidden = false;
         downloadAudio.hidden = false;
         downloadPanel.hidden = true;
-        downloadCommand.textContent = "";
+        activeRun += 1;
         message.textContent = "Video ready.";
         message.classList.remove("error");
         input.removeAttribute("aria-invalid");
@@ -406,8 +524,14 @@ const page = String.raw`<!doctype html>
         loadVideo(input.value);
       });
 
-      downloadVideo.addEventListener("click", () => showDownload("video"));
-      downloadAudio.addEventListener("click", () => showDownload("audio"));
+      downloadVideo.addEventListener("click", () => startDownload("video"));
+      downloadAudio.addEventListener("click", () => startDownload("audio"));
+
+      passwordForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        savedPassword(passwordInput.value);
+        startDownload(pendingKind);
+      });
 
       input.addEventListener("paste", () => {
         window.setTimeout(() => {
@@ -425,7 +549,7 @@ const page = String.raw`<!doctype html>
 </html>`;
 
 const securityHeaders = {
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "content-type": "text/html; charset=utf-8",
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
   "referrer-policy": "strict-origin-when-cross-origin",
@@ -433,9 +557,96 @@ const securityHeaders = {
   "x-frame-options": "DENY",
 };
 
+// Runs yt-dlp and ffmpeg; see container/.
+export class Downloader extends Container {
+  defaultPort = 8080;
+  sleepAfter = "5m";
+}
+
+const encoder = new TextEncoder();
+
+function json(body, status) {
+  return Response.json(body, {
+    status,
+    headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+  });
+}
+
+async function sign(secret, value) {
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// Signing both sides gives equal-length values, so the comparison reveals nothing about the secret.
+async function matches(secret, given, expected) {
+  const [a, b] = await Promise.all([sign(secret, given), sign(secret, expected)]);
+  let difference = 0;
+  for (let i = 0; i < a.length; i += 1) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return difference === 0;
+}
+
+async function startJob(request, env) {
+  const { success } = await env.PASSWORD_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
+  if (!success) return json({ error: "Too many attempts. Wait a minute and try again." }, 429);
+
+  const secret = env.DOWNLOAD_PASSWORD;
+  if (!(await matches(secret, request.headers.get("x-download-password") || "", secret))) {
+    return json({ error: "Wrong password." }, 401);
+  }
+
+  const body = await request.json().catch(() => null);
+  if (!/^[A-Za-z0-9_-]{11}$/.test(body?.videoId) || !["video", "audio"].includes(body?.kind)) {
+    return json({ error: "Invalid request." }, 400);
+  }
+
+  const id = crypto.randomUUID();
+  const job = id + "." + (await sign(secret, "job:" + id));
+  const response = await getContainer(env.DOWNLOADER).fetch(new Request("http://container/jobs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ job, videoId: body.videoId, kind: body.kind }),
+  }));
+  if (!response.ok) return json(await response.json(), response.status);
+  return json({ job }, 202);
+}
+
+async function handleApi(request, env, pathname) {
+  if (!env.DOWNLOAD_PASSWORD) {
+    return json({ error: "Cloud downloads aren’t set up yet." }, 503);
+  }
+
+  if (pathname === "/api/jobs" && request.method === "POST") return startJob(request, env);
+
+  // Job links carry a signature, so strangers can't wake the container.
+  const match = pathname.match(/^\/api\/jobs\/([0-9a-f-]{36})\.([0-9a-f]{64})(\/file)?$/);
+  if (request.method !== "GET" || !match) return json({ error: "Not found." }, 404);
+  const [, id, signature, file = ""] = match;
+  if (!(await matches(env.DOWNLOAD_PASSWORD, signature, await sign(env.DOWNLOAD_PASSWORD, "job:" + id)))) {
+    return json({ error: "Not found." }, 404);
+  }
+
+  const response = await getContainer(env.DOWNLOADER).fetch(
+    new Request("http://container/jobs/" + id + "." + signature + file),
+  );
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-store");
+  headers.set("x-content-type-options", "nosniff");
+  return new Response(response.body, { status: response.status, headers });
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/api/")) {
+      try {
+        return await handleApi(request, env, url.pathname);
+      } catch (error) {
+        console.error("Download service error", error);
+        return json({ error: "The download service is unavailable." }, 502);
+      }
+    }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method not allowed", {
