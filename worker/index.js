@@ -202,12 +202,14 @@ const page = String.raw`<!doctype html>
 
       .actions {
         display: flex;
+        flex-wrap: wrap;
+        gap: 0.6rem;
         justify-content: flex-end;
         min-height: 3.75rem;
         padding-top: 0.75rem;
       }
 
-      .youtube-link {
+      .youtube-link, .secondary {
         min-height: 2.75rem;
         padding: 0.65rem 0.95rem;
         border: 1px solid var(--line);
@@ -216,14 +218,37 @@ const page = String.raw`<!doctype html>
         font-size: 0.9rem;
       }
 
-      .youtube-link:hover { background: #27272a; }
+      .youtube-link:hover, .secondary:hover { background: #27272a; }
+
+      .download-panel {
+        margin-top: 0.75rem;
+        padding: 1rem;
+        border: 1px solid var(--line);
+        border-radius: 0.9rem;
+        background: var(--panel);
+      }
+
+      .download-panel p { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.55; }
+      .download-panel a { color: var(--text); }
+
+      .command {
+        display: block;
+        margin: 0.75rem 0;
+        padding: 0.8rem 0.9rem;
+        border-radius: 0.6rem;
+        background: #050505;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.9rem;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
       [hidden] { display: none !important; }
 
       @media (max-width: 640px) {
         .shell { width: min(100% - 1.25rem, 72rem); padding-top: 1.5rem; }
         header { margin-bottom: 1.5rem; }
         form { grid-template-columns: 1fr; }
-        button { width: 100%; }
+        button, .youtube-link { width: 100%; }
         .stage { border-radius: 0.9rem; }
         .empty { font-size: 0.9rem; }
       }
@@ -264,8 +289,15 @@ const page = String.raw`<!doctype html>
         </div>
       </section>
       <div class="actions">
+        <button class="secondary" id="download-video" type="button" aria-controls="download-panel" hidden>Download video</button>
+        <button class="secondary" id="download-audio" type="button" aria-controls="download-panel" hidden>Download audio</button>
         <a class="youtube-link" id="youtube-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on YouTube ↗</a>
       </div>
+      <section class="download-panel" id="download-panel" aria-label="Download command" hidden>
+        <p id="download-status" role="status" aria-live="polite"></p>
+        <code class="command" id="download-command"></code>
+        <p>Needs <a href="https://github.com/yt-dlp/yt-dlp/wiki/Installation" target="_blank" rel="noopener noreferrer">yt-dlp</a> and ffmpeg on your computer. Only download videos you own or have permission to save.</p>
+      </section>
     </main>
 
     <script>
@@ -275,6 +307,12 @@ const page = String.raw`<!doctype html>
       const emptyState = document.querySelector("#empty-state");
       const message = document.querySelector("#message");
       const youtubeLink = document.querySelector("#youtube-link");
+      const downloadVideo = document.querySelector("#download-video");
+      const downloadAudio = document.querySelector("#download-audio");
+      const downloadPanel = document.querySelector("#download-panel");
+      const downloadStatus = document.querySelector("#download-status");
+      const downloadCommand = document.querySelector("#download-command");
+      let currentVideoId = null;
 
       function extractVideoId(value) {
         const candidate = value.trim();
@@ -303,6 +341,26 @@ const page = String.raw`<!doctype html>
         return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
       }
 
+      async function showDownload(kind) {
+        if (!currentVideoId) return;
+        const preset = kind === "audio" ? "mp3" : "mp4";
+        const command = "yt-dlp -t " + preset + ' "https://www.youtube.com/watch?v=' + currentVideoId + '"';
+        downloadCommand.textContent = command;
+        downloadPanel.hidden = false;
+
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(command);
+          copied = true;
+        } catch {
+          // Clipboard access can be blocked; the command stays visible to copy by hand.
+        }
+        if (downloadCommand.textContent !== command) return;
+        downloadStatus.textContent = (copied ? "Command copied. Paste it" : "Copy this command and paste it") +
+          " into a terminal to save the " + kind + " as an " + preset.toUpperCase() + ".";
+        downloadPanel.scrollIntoView({ block: "nearest" });
+      }
+
       function loadVideo(rawValue) {
         const id = extractVideoId(rawValue);
         if (!id) {
@@ -327,6 +385,11 @@ const page = String.raw`<!doctype html>
         emptyState.hidden = true;
         youtubeLink.href = "https://www.youtube.com/watch?v=" + id;
         youtubeLink.hidden = false;
+        currentVideoId = id;
+        downloadVideo.hidden = false;
+        downloadAudio.hidden = false;
+        downloadPanel.hidden = true;
+        downloadCommand.textContent = "";
         message.textContent = "Video ready.";
         message.classList.remove("error");
         input.removeAttribute("aria-invalid");
@@ -342,6 +405,9 @@ const page = String.raw`<!doctype html>
         event.preventDefault();
         loadVideo(input.value);
       });
+
+      downloadVideo.addEventListener("click", () => showDownload("video"));
+      downloadAudio.addEventListener("click", () => showDownload("audio"));
 
       input.addEventListener("paste", () => {
         window.setTimeout(() => {
