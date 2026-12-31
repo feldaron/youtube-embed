@@ -17,7 +17,6 @@ A small Cloudflare Worker that turns a pasted YouTube link into a responsive emb
 Docker must be running, because Wrangler builds the download container.
 
 ```sh
-npm install
 npx wrangler dev
 ```
 

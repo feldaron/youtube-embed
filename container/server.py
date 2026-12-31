@@ -129,6 +129,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(202, {"status": "running"})
 
     def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"ok": True})
         match = JOB_PATH.fullmatch(self.path)
         job = jobs.get(match[1]) if match else None
         if not job:

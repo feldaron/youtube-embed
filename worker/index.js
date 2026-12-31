@@ -1,4 +1,4 @@
-import { Container, getContainer } from "@cloudflare/containers";
+import { DurableObject } from "cloudflare:workers";
 
 const page = String.raw`<!doctype html>
 <html lang="en">
@@ -557,10 +557,53 @@ const securityHeaders = {
   "x-frame-options": "DENY",
 };
 
-// Runs yt-dlp and ffmpeg; see container/.
-export class Downloader extends Container {
-  defaultPort = 8080;
-  sleepAfter = "5m";
+const CONTAINER_PORT = 8080;
+const IDLE_MS = 5 * 60 * 1000;
+
+// Runs yt-dlp and ffmpeg in a container; see container/.
+export class Downloader extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (ctx.container.running) {
+      ctx.blockConcurrencyWhile(() => ctx.container.setInactivityTimeout(IDLE_MS));
+    }
+  }
+
+  async fetch(request) {
+    if (request.method === "POST") {
+      this.starting ??= this.start().finally(() => {
+        this.starting = undefined;
+      });
+      await this.starting;
+    } else if (!this.ctx.container.running) {
+      // Jobs live in the container's memory, so there is nothing to wake it for.
+      return json({ error: "That download has expired. Start it again." }, 404);
+    }
+    return this.ctx.container.getTcpPort(CONTAINER_PORT).fetch(request);
+  }
+
+  async start() {
+    const { container } = this.ctx;
+    if (!container.running) {
+      container.start({ image: container.images.downloader, instance: "basic", enableInternet: true });
+    }
+    await container.setInactivityTimeout(IDLE_MS);
+
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      try {
+        const response = await container.getTcpPort(CONTAINER_PORT).fetch("http://container/health", {
+          signal: AbortSignal.timeout(1000),
+        });
+        await response.body?.cancel();
+        if (response.ok) return;
+      } catch {
+        // Not listening yet.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error("The download container did not start in time");
+  }
 }
 
 const encoder = new TextEncoder();
@@ -586,7 +629,12 @@ async function matches(secret, given, expected) {
   return difference === 0;
 }
 
-async function startJob(request, env) {
+// One shared instance, so only one container ever runs.
+function downloader(ctx) {
+  return ctx.exports.Downloader.getByName("main");
+}
+
+async function startJob(request, env, ctx) {
   const { success } = await env.PASSWORD_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
   if (!success) return json({ error: "Too many attempts. Wait a minute and try again." }, 429);
 
@@ -602,7 +650,7 @@ async function startJob(request, env) {
 
   const id = crypto.randomUUID();
   const job = id + "." + (await sign(secret, "job:" + id));
-  const response = await getContainer(env.DOWNLOADER).fetch(new Request("http://container/jobs", {
+  const response = await downloader(ctx).fetch(new Request("http://container/jobs", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ job, videoId: body.videoId, kind: body.kind }),
@@ -611,12 +659,12 @@ async function startJob(request, env) {
   return json({ job }, 202);
 }
 
-async function handleApi(request, env, pathname) {
+async function handleApi(request, env, ctx, pathname) {
   if (!env.DOWNLOAD_PASSWORD) {
     return json({ error: "Cloud downloads aren’t set up yet." }, 503);
   }
 
-  if (pathname === "/api/jobs" && request.method === "POST") return startJob(request, env);
+  if (pathname === "/api/jobs" && request.method === "POST") return startJob(request, env, ctx);
 
   // Job links carry a signature, so strangers can't wake the container.
   const match = pathname.match(/^\/api\/jobs\/([0-9a-f-]{36})\.([0-9a-f]{64})(\/file)?$/);
@@ -626,7 +674,7 @@ async function handleApi(request, env, pathname) {
     return json({ error: "Not found." }, 404);
   }
 
-  const response = await getContainer(env.DOWNLOADER).fetch(
+  const response = await downloader(ctx).fetch(
     new Request("http://container/jobs/" + id + "." + signature + file),
   );
   const headers = new Headers(response.headers);
@@ -636,12 +684,12 @@ async function handleApi(request, env, pathname) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, url.pathname);
+        return await handleApi(request, env, ctx, url.pathname);
       } catch (error) {
         console.error("Download service error", error);
         return json({ error: "The download service is unavailable." }, 502);

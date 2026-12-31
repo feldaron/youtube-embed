@@ -7,14 +7,12 @@
   "containers": [
     {
       "class_name": "Downloader",
-      "image": "./container/Dockerfile",
-      "instance_type": "basic",
-      "max_instances": 1
+      "scheduling_policy": "durable_object",
+      "images": {
+        "downloader": { "dockerfile": "./container/Dockerfile" }
+      }
     }
   ],
-  "durable_objects": {
-    "bindings": [{ "name": "DOWNLOADER", "class_name": "Downloader" }]
-  },
   "exports": {
     "Downloader": { "type": "durable-object", "storage": "sqlite" }
   },
